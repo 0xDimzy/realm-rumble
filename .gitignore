@@ -1,0 +1,12 @@
+node_modules/
+.env
+*.log
+logs/
+state/
+# archive/   # keep on disk; uncomment above line to gitignore
+.idea/
+.vscode/
+*.swp
+.DS_Store
+wallets.json
+wallets-*.json

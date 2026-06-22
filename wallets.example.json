@@ -1,0 +1,20 @@
+{
+  "$schema": "internal — not validated",
+  "_comment": "Realm Rumble multi-wallet config. Copy to wallets.json and fill in YOUR data. walletIndex → proxy[walletIndex % proxies.length] (sequential sticky pairing). Add/remove entries freely; restart required. NEVER generate wallets — paste yours only.",
+  "global": {
+    "logRoot": "/root/realm-rumble-bot/logs/multi",
+    "stateRoot": "/root/realm-rumble-bot/state/multi",
+    "labelPrefix": "rr"
+  },
+  "proxies": [
+    "http://USER:PASS@resi.example.com:10000"
+  ],
+  "wallets": [
+    {
+      "_comment": "Solana wallet",
+      "address": "YOUR_WALLET_ADDRESS_BASE58",
+      "privateKey": "YOUR_PRIVATE_KEY_HEX_OR_BASE58_OR_JSON_OR_BASE64",
+      "label": "wallet-1"
+    }
+  ]
+}

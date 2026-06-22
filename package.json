@@ -1,0 +1,22 @@
+{
+  "name": "realm-rumble-bot",
+  "version": "1.0.0",
+  "description": "Autoplay bot for Realm Rumble (playrealmrumble.com) — Solana wallet auth + socket.io gameplay",
+  "main": "bot.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node bot.js",
+    "test-auth": "node scripts/test-auth.js",
+    "test-snapshot": "node scripts/test-snapshot.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "axios": "^1.7.7",
+    "bs58": "^6.0.0",
+    "dotenv": "^16.4.5",
+    "socket.io-client": "^4.7.5",
+    "tweetnacl": "^1.0.3"
+  }
+}
