@@ -3,7 +3,8 @@
 // PURPOSE
 //   Safe-mode 24h autoplay. Token-only actions (no wallet signing).
 //   Covers all in-game actions: train/upgrade/attack, gather, boss,
-//   quest, daily, equip, tournament. Systemd-supervised.
+//   quest, daily, equip, tournament, plus v1.1 coin-features
+//   (spinner, armoury, hero equip, traits, tools). Systemd-supervised.
 //
 // FEATURES
 //   • Target rotation    — recent-attack blacklist (3 min TTL) prevents
@@ -17,8 +18,10 @@
 //   • Tightened pacing   — distracted pause 25-90s @ 0.5% (was 5-15min @ 1.2%)
 //   • Memory safety      — RSS watch every 30min, log rotation @ 50MB,
 //                          soft-restart @ 450MB (systemd brings it back fresh)
+//   • v1.1 coin features — spinner wheel (free 12h), army armoury (auto),
+//                          hero equip/traits/tools (conditional on 500+ coins)
 //
-// EMIT CONVENTIONS (extracted from /assets/index-Byo4HYTC.js)
+// EMIT CONVENTIONS (extracted from /assets/index-Byo4HYTC.js / index-BNryvm51.js)
 //   • train            { building: TYPE, unit, quantity }         ← TYPE string
 //   • upgrade          { buildingId }
 //   • demolish         { buildingId }
@@ -33,6 +36,14 @@
 //   • market:equip     { instanceId }                             ← relics
 //   • character:equip  { instanceId }                             ← characters
 //   • tournament:join
+//
+//   v1.1 (from /assets/index-BNryvm51.js):
+//   • spinner:spin       (no payload)                              ← free 12h
+//   • buyArmoury       { kind: "weapon"|"armour", unit }           ← army eq (auto)
+//   • buyArmoury       { kind: "helmet"|"heroArmour" }             ← hero eq (cond)
+//   • buyTrait         { traitId }                                 ← cond on gold
+//   • upgradeTool      { tool: "sword"|"axe"|"pickaxe" }           ← cond on gold
+//   • spinner:result   event (server pushes reward after spinner:spin)
 //
 //   Wallet is read-only. NO exchange/market buy/shop/governance.
 
@@ -89,6 +100,19 @@ const CFG = {
   // claim sweep: periodic probe to catch unclaimable rewards
   CLAIM_SWEEP_INTERVAL_MS: 5 * 60_000,        // 5 min
   TOURNAMENT_CLAIM_PROBE_INTERVAL_MS: 10 * 60_000,  // 10 min
+  // v1.1 features: spinner, army armoury, hero equip, traits, tools
+  SPIN_INTERVAL_MS:        30 * 60_000,       // probe spinner every 30 min
+  ARMOURY_INTERVAL_MS:     2 * 60_000,        // army eq (auto, priority)
+  HERO_EQUIP_INTERVAL_MS:  3 * 60_000,        // hero helmet/armour (conditional)
+  TRAIT_INTERVAL_MS:       2 * 60_000,        // learn traits (conditional)
+  TOOL_INTERVAL_MS:        3 * 60_000,        // hero tools (conditional)
+  RESERVE_COINS:           500,               // keep >=500 coins untouched for conditional features
+  ARMOURY_MAX_WEAPON:      8,                 // server cap (Y2)
+  ARMOURY_MAX_ARMOUR:      12,                // server cap (Fc)
+  HERO_EQUIP_MAX:          8,                 // server cap (Ty)
+  HERO_TOOLS:              ['sword', 'axe', 'pickaxe'],
+  TRAIT_BUY_ORDER:         ['hardy','keen','brawler','ironhide','swift','gatherer','berserker','warlord','juggernaut','duelist'],
+  SPINNER_COOLDOWN_MS:     12 * 60 * 60 * 1000,   // 12h (Z7)
   // memory safety
   MAX_LOG_FILE_BYTES: 50 * 1024 * 1024,      // rotate bot.log at 50MB
   MEMORY_CHECK_INTERVAL_MS: 30 * 60_000,      // log RSS every 30 min
@@ -149,6 +173,14 @@ const BUILD_COST = {
   temple:         { wood: 220, stone: 180 },
 };
 const UPGRADE_MULT = 1.8;
+
+// v1.1: coin-based cost formulas (mirror server-side; from RE of index-BNryvm51.js)
+// Army weapon/armour: Q2(level) = round(40 * 1.7^level)
+// Hero helmet/body:   J2(level) = round(35 * 1.65^level)
+const ARMOURY_COST = (l) => Math.round(40 * Math.pow(1.7, l));
+const HERO_EQUIP_COST = (l) => Math.round(35 * Math.pow(1.65, l));
+// Tool cost formula not exposed in bundle — best-effort, server validates.
+// Spinner cooldown is server-side (Z7 = 12h).
 
 fs.mkdirSync(path.dirname(CFG.LOG_FILE), { recursive: true });
 fs.mkdirSync(CFG.STATE_DIR, { recursive: true });
@@ -272,6 +304,12 @@ const S = {
   lastBuildAt: 0,
   lastBossAt: 0, lastQuestAt: 0, lastEquipAt: 0, lastTournamentAt: 0,
   lastTournamentClaimAt: 0,
+  // v1.1: 5 new features
+  lastSpinAt: 0,
+  lastArmouryAt: 0,
+  lastHeroEquipAt: 0,
+  lastTraitAt: 0,
+  lastToolAt: 0,
   _lastTournamentId: null,      // for win-flag reset on new tournament
   _loggedLastWin: false,
   _tournamentHistory: [],        // ['win', 'loss', ...] — last 20 tournaments
@@ -305,9 +343,15 @@ const S = {
 const STATS = {
   trains: 0, attacks: 0, upgrades: 0, gathers: 0, builds: 0, dailyClaims: 0,
   bossAttacks: 0, questClaims: 0, equips: 0, tournamentJoins: 0,
-  tournamentClaims: 0,
-  ageAdvances: 0,
-  // extended metrics
+ tournamentClaims: 0,
+ ageAdvances: 0,
+ // v1.1: 5 new features
+ spins: 0,                // spinner:spin attempts
+ armouryUpgrades: 0,      // buyArmoury weapon/armour for units
+ heroEquips: 0,           // buyArmoury helmet/heroArmour
+ traitsLearned: 0,        // buyTrait success
+ toolUpgrades: 0,         // upgradeTool success
+ // extended metrics
   attackCooldownFails: 0,    // times we hit server-side cooldown
   bossProbes: 0,             // boss probe attempts (success or fail)
   bossProbeRejects: 0,       // boss probe rejected by server
@@ -876,6 +920,160 @@ async function actionEquipRelics() {
   S.lastEquipAt = Date.now();
 }
 
+// ─── v1.1 features: spinner, army armoury, hero equip, traits, tools ─────
+//
+// All 5 features cost `e.coins` (raid currency), not resources.
+// "Conditional" features (3, 4, 5) require coins > RESERVE_COINS before spending.
+
+// 1) Spinner Wheel — free spin every 12h (server-enforced Z7 = 43_200_000 ms).
+//    One emit per cycle, then wait for `spinner:result` event (handled below).
+async function actionSpin() {
+  if (Date.now() - S.lastSpinAt < jitter(CFG.SPIN_INTERVAL_MS)) return;
+  if (shouldSkip()) return;
+  if (!S.snap) return;
+  if (!S.sock || !S.sock.connected) return;
+
+  // Cheap local cooldown check via snap state (server is authoritative)
+  const spinnerState = S.snap.spinner || S.snap.empire?.spinner || {};
+  const lastSpin = Number(spinnerState.lastSpinAt) || 0;
+  if (lastSpin > 0 && Date.now() < lastSpin + CFG.SPINNER_COOLDOWN_MS) {
+    // Server says not ready — update timer to avoid re-checking every tick
+    S.lastSpinAt = Date.now();
+    return;
+  }
+
+  await humanThink();
+  if (await emitSafe('spinner:spin')) {
+    S.lastSpinAt = Date.now();
+    STATS.spins++;
+    log('SPIN', '→ spinned (awaiting result)');
+  }
+}
+
+// 2) Army Armoury — upgrade weapon/armour for spearman/archer/knight.
+//    Auto, priority (Dimzy 2026-06-22: "Upgrade Army Equipment").
+//    Skips villager (defenders — armoury mostly affects attacking units).
+async function actionArmoury() {
+  if (Date.now() - S.lastArmouryAt < jitter(CFG.ARMOURY_INTERVAL_MS)) return;
+  if (shouldSkip()) return;
+  if (!S.snap) return;
+  const e = S.snap.empire;
+  const a = e.armoury || { weapon: {}, armour: {} };
+  const coins = e.coins || 0;
+  const units = ['spearman', 'archer', 'knight'];   // skip villager
+
+  // Round-robin: alternate between weapon and armour across units so we
+  // don't always pile into the same unit's weapon first.
+  const tasks = [];
+  for (const unit of units) {
+    tasks.push({ unit, kind: 'weapon' });
+    tasks.push({ unit, kind: 'armour' });
+  }
+
+  for (const { unit, kind } of tasks) {
+    const cap = kind === 'weapon' ? CFG.ARMOURY_MAX_WEAPON : CFG.ARMOURY_MAX_ARMOUR;
+    const lvl = (a[kind] && a[kind][unit]) || 0;
+    if (lvl >= cap) continue;
+    const cost = ARMOURY_COST(lvl);
+    if (coins < cost) continue;
+    await humanThink();
+    if (await emitSafe('buyArmoury', { kind, unit })) {
+      STATS.armouryUpgrades++;
+      log('ARMOURY', `${unit} ${kind} L${lvl}→L${lvl + 1} (cost=${cost} coins)`);
+      S.lastArmouryAt = Date.now();
+      return;
+    }
+  }
+  // No affordable upgrade — bump timer to avoid re-trying every tick
+  S.lastArmouryAt = Date.now();
+}
+
+// 3) Hero Equipment — helmet + body armour (Dimzy: "If have more Gold").
+//    Conditional: only buy if coins - cost > RESERVE_COINS.
+async function actionHeroEquip() {
+  if (Date.now() - S.lastHeroEquipAt < jitter(CFG.HERO_EQUIP_INTERVAL_MS)) return;
+  if (shouldSkip()) return;
+  if (!S.snap) return;
+  const e = S.snap.empire;
+  const a = e.armoury || {};
+  const spendable = (e.coins || 0) - CFG.RESERVE_COINS;
+  if (spendable < 50) { S.lastHeroEquipAt = Date.now(); return; }   // nothing affordable
+
+  for (const kind of ['helmet', 'heroArmour']) {
+    const lvl = a[kind] || 0;
+    if (lvl >= CFG.HERO_EQUIP_MAX) continue;
+    const cost = HERO_EQUIP_COST(lvl);
+    if (spendable < cost) continue;
+    await humanThink();
+    if (await emitSafe('buyArmoury', { kind })) {
+      STATS.heroEquips++;
+      log('HEROEQ', `${kind} L${lvl}→L${lvl + 1} (cost=${cost}, reserve=${CFG.RESERVE_COINS})`);
+      S.lastHeroEquipAt = Date.now();
+      return;
+    }
+  }
+  S.lastHeroEquipAt = Date.now();
+}
+
+// 4) Learn Traits — buy unlearned traits in CFG.TRAIT_BUY_ORDER.
+//    Free traits (hardy/keen/brawler) always grab; paid ones gated by RESERVE_COINS.
+async function actionLearnTrait() {
+  if (Date.now() - S.lastTraitAt < jitter(CFG.TRAIT_INTERVAL_MS)) return;
+  if (shouldSkip()) return;
+  if (!S.snap) return;
+  const e = S.snap.empire;
+  const have = new Set(e.traits || []);
+  const coins = e.coins || 0;
+
+  for (const id of CFG.TRAIT_BUY_ORDER) {
+    if (have.has(id)) continue;
+    // Server validates cost — we don't have per-trait price in our snapshot.
+    // Just try; if it's paid and we lack coins, server will reject (and we
+    // log it, then move on). Reserve is enforced by NOT touching coins < RESERVE_COINS.
+    if (coins < CFG.RESERVE_COINS && !isFreeTrait(id)) continue;   // skip paid under reserve
+    await humanThink();
+    if (await emitSafe('buyTrait', { traitId: id })) {
+      STATS.traitsLearned++;
+      log('TRAIT', `learned ${id}`);
+      S.lastTraitAt = Date.now();
+      return;
+    }
+  }
+  S.lastTraitAt = Date.now();
+}
+
+// Free traits from RE — always safe to grab (cost: 0)
+const FREE_TRAITS = new Set(['hardy', 'keen', 'brawler']);
+function isFreeTrait(id) { return FREE_TRAITS.has(id); }
+
+// 5) Upgrade Tools — sword/axe/pickaxe for the hero (Dimzy: "If Have Gold").
+//    Cost formula not exposed in bundle — best-effort, server validates.
+//    Priority: sword (combat damage) > axe (gather food/wood) > pickaxe (gather stone).
+async function actionUpgradeTool() {
+  if (Date.now() - S.lastToolAt < jitter(CFG.TOOL_INTERVAL_MS)) return;
+  if (shouldSkip()) return;
+  if (!S.snap) return;
+  const e = S.snap.empire;
+  const hero = e.hero;
+  if (!hero) return;
+  const tools = hero.tools || {};
+  const spendable = (e.coins || 0) - CFG.RESERVE_COINS;
+  if (spendable < 100) { S.lastToolAt = Date.now(); return; }
+
+  for (const tool of CFG.HERO_TOOLS) {
+    const lvl = tools[tool] || 0;
+    // No max known — server caps somewhere. Just try.
+    await humanThink();
+    if (await emitSafe('upgradeTool', { tool })) {
+      STATS.toolUpgrades++;
+      log('TOOL', `${tool} L${lvl}→L${lvl + 1} (best-effort, server validates cost)`);
+      S.lastToolAt = Date.now();
+      return;
+    }
+  }
+  S.lastToolAt = Date.now();
+}
+
 async function actionTournament() {
   if (Date.now() - S.lastTournamentAt < jitter(CFG.TOURNAMENT_INTERVAL_MS)) return;
   if (shouldSkip()) return;
@@ -1061,6 +1259,17 @@ async function main() {
         STATS.dailyClaims++;
       }
     });
+    // v1.1: spinner result handler — log the reward (or cooldown rejection)
+    S.sock.on('spinner:result', (r) => {
+      if (!r) return;
+      if (r.ok) {
+        const reward = r.reward || r.prize || r;
+        const summary = typeof reward === 'object' ? JSON.stringify(reward).slice(0, 150) : reward;
+        log('SPIN', `🎰 result: ${summary}`);
+      } else {
+        log('SPIN', `cooldown/fail: ${JSON.stringify(r).slice(0, 150)}`);
+      }
+    });
     S.sock.on('disconnect', async (r) => {
       log('WARN', `ws disconnect: ${r}`);
       if (reconnecting) return;
@@ -1191,6 +1400,12 @@ async function main() {
       await actionBoss();
       await actionBossProbe();   // aligned boss probe
       await actionTournament();
+      // v1.1: 5 new features
+      await actionSpin();          // spinner wheel — free
+      await actionArmoury();       // army eq — auto, priority
+      await actionHeroEquip();     // conditional on coins
+      await actionLearnTrait();    // conditional on coins
+      await actionUpgradeTool();   // conditional on coins
       checkMemory();              // RSS watch
     } catch (err) {
       log('ERROR', err.stack || err.message);
@@ -1211,6 +1426,8 @@ async function main() {
         `uptime=${Math.floor((Date.now() - S.startedAt) / 60_000)}m ` +
         `cap=${popCap(e2)} free=${popCap(e2) - popUsed(e2)} ` +
         `power=${e2.power} coins=${e2.coins} raids=${e2.raidsWon}W/${e2.raidsLost}L age=${e2.age} ` +
+        `spin=${STATS.spins} armoury=${STATS.armouryUpgrades} heroEq=${STATS.heroEquips} ` +
+        `trait=${STATS.traitsLearned} tool=${STATS.toolUpgrades} ` +
         `rss=${Math.round(process.memoryUsage().rss/1024/1024)}MB`
       );
     }

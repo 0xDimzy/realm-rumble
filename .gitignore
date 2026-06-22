@@ -3,7 +3,7 @@ node_modules/
 *.log
 logs/
 state/
-# archive/   # keep on disk; uncomment above line to gitignore
+archive/   # keep on disk; uncomment above line to gitignore
 .idea/
 .vscode/
 *.swp

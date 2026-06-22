@@ -1,0 +1,43 @@
+[Unit]
+Description=Realm Rumble Autoplay Bot (token-only, systemd-supervised)
+Documentation=file:///root/realm-rumble-bot/README.md
+After=network-online.target
+Wants=network-online.target
+
+# Anti crash-loop: stop trying after 10 restarts in 5 minutes
+StartLimitBurst=10
+StartLimitIntervalSec=300
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/realm-rumble-bot
+ExecStart=/root/realm-rumble-bot/loop-foreground.sh
+
+# Restart policy
+Restart=always
+RestartSec=10
+
+# Kill only the main PID (loop-foreground.sh forwards SIGTERM to node child)
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Hard resource limits (safety net)
+LimitNOFILE=65536
+MemoryMax=2G
+
+# Hardening (kept light since bot needs network + log writes)
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Environment
+Environment=NODE_ENV=production
+Environment="NODE_OPTIONS=--max-old-space-size=1024 --expose-gc"
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=realm-rumble
+
+[Install]
+WantedBy=multi-user.target
